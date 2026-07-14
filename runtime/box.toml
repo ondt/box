@@ -1,0 +1,21 @@
+# The profile selects which persistent home this project uses, kept under
+# ${XDG_DATA_HOME:-~/.local/share}/box/profiles/. Projects that share a profile
+# name share one home -- state, caches, agent logins; projects with different
+# names stay isolated. This is the name given to --init.
+profile = "@PROFILE@"
+
+# Environment variables set inside the sandbox.
+# [env]
+# GIT_AUTHOR_NAME = "bot"          # literal value
+# GITHUB_TOKEN.passthrough = true  # value taken from the host environment
+
+# Extra bind mounts, beyond the project directory and the per-profile home.
+# The key is the path inside the sandbox, the value the host path to mount.
+
+# Read-only binds:
+# [mount.ro]
+# "/mnt/docs" = "~/reference-docs"
+
+# Read-write binds ("PATH" = true mounts the same path on both sides):
+# [mount.rw]
+# "/srv/shared" = true

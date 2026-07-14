@@ -1,0 +1,12 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+
+# Nix build results
+result
+result-*
