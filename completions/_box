@@ -1,0 +1,15 @@
+#compdef box
+
+_box_profiles() {
+  local -a profiles
+  profiles=( ${XDG_DATA_HOME:-$HOME/.local/share}/box/profiles/*(N/:t) )
+  _describe -t profiles 'profile' profiles
+}
+
+_arguments -S \
+  '(- *)'{-h,--help}'[show help message and exit]' \
+  '(- *)--init[write a .box.toml with profile NAME into the current directory, then exit]:profile:_box_profiles' \
+  '(--profile)--tmp[use a throwaway profile: fresh home, deleted on exit]' \
+  '(--tmp)--profile[use the profile NAME; any .box.toml is ignored]:profile:_box_profiles' \
+  '(-)1:command:_command_names -e' \
+  '*::arguments:_normal'

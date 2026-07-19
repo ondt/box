@@ -24,6 +24,7 @@
             install -Dm644 ${./runtime/policy.nft} $out/share/box/policy.nft
             install -Dm644 ${./runtime/resolv.conf} $out/share/box/resolv.conf
             install -Dm644 ${./runtime/box.toml} $out/share/box/box.toml
+            install -Dm644 ${./completions/_box} $out/share/zsh/site-functions/_box
             patchShebangs $out/bin/box
             wrapProgram $out/bin/box --prefix PATH : ${pkgs.lib.makeBinPath [
               pkgs.bubblewrap # sandbox construction (bwrap)
