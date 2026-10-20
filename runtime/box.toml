@@ -11,11 +11,19 @@ profile = "@PROFILE@"
 
 # Extra bind mounts, beyond the project directory and the per-profile home.
 # The key is the path inside the sandbox, the value the host path to mount.
+# "PATH" = true mounts the same path on both sides. ~ in a key is the sandbox
+# $HOME (the profile home), ~ in a value is your real home, so "~/X" = true
+# puts the host's ~/X at $HOME/X inside the sandbox. Relative paths resolve
+# against the directory of this file.
 
 # Read-only binds:
 # [mount.ro]
+# "~/.gitconfig" = true
 # "/mnt/docs" = "~/reference-docs"
 
-# Read-write binds ("PATH" = true mounts the same path on both sides):
+# Read-write binds. Bind a directory rather than a single file: tools that
+# save by writing a temp file and renaming it over the target (git config,
+# most editors) fail with EBUSY on a single-file bind.
 # [mount.rw]
+# "~/.config/git" = true
 # "/srv/shared" = true

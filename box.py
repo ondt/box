@@ -279,7 +279,9 @@ class Config:
 
     def _read_mounts(self, mounts: dict, table: str) -> list[tuple[str, str]]:
         """(host, sandbox) pairs. Key is the sandbox path, value the host path;
-        true means same path on both sides, false disables the entry."""
+        true means same path on both sides, false disables the entry. The host
+        path comes back expanded; the sandbox path stays raw, because its ~
+        is the profile home, which is only known in build_bwrap_args."""
         box_dir = self.path.parent
         table_data = mounts.get(table) or {}
         if not isinstance(table_data, dict):
@@ -295,13 +297,12 @@ class Config:
                     f"[mount.{table}] in {self.path}: invalid value for: {sandbox}\n"
                     'Use "SANDBOX_PATH" = "HOST_PATH" or "PATH" = true '
                     "for the same path on both sides.")
-            out.append((expand_path(host, box_dir), expand_path(sandbox, box_dir)))
+            out.append((expand_path(host, box_dir, os.environ["HOME"]), sandbox))
         return out
 
 
-def expand_path(p: str, box_dir: Path) -> str:
-    """~/ is the real home; relative paths resolve against the .box.toml dir."""
-    home = os.environ["HOME"]
+def expand_path(p: str, box_dir: Path, home: str) -> str:
+    """~/ is home; relative paths resolve against the .box.toml dir."""
     if p == "~":
         return home
     if p.startswith("~/"):
@@ -435,7 +436,7 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
                 real = os.path.realpath(host)
                 if not os.path.exists(real):
                     raise BoxError(f"[mount.{table}] host path does not exist: {host}")
-                args += [flag, real, sandbox]
+                args += [flag, real, expand_path(sandbox, cfg.path.parent, sandbox_home)]
     # Freeze the ephemeral skeleton read-only so accidental writes fail loudly
     # (EROFS) rather than silently vanishing on exit. --remount-ro is
     # non-recursive, so the rw sub-mounts ($HOME, the cwd, the writable tmpfs,
