@@ -5,6 +5,8 @@ Filesystem: system read-only (/nix, /etc, ...); /home is a tmpfs with a
 persistent per-profile home bind-mounted at its real path and used as $HOME;
 host PATH entries not already covered by a system mount are bind-mounted
 read-only at the same path; the cwd bind-mounted read-write at its real path.
+TMPDIR is a per-profile host dir bound at the same path, so temp paths printed
+inside the sandbox also work on the host.
 
 Network: own netns via pasta (user-mode NAT); nftables drops RFC1918,
 link-local, CGNAT and ULA, so only the internet is reachable; the host
@@ -22,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -170,7 +173,9 @@ def run(args: argparse.Namespace) -> int:
     confirm_cwd(pwd_real, data_dir)
 
     scratch = Path(tempfile.mkdtemp(prefix="box.", dir=os.environ.get("XDG_RUNTIME_DIR", "/tmp")))
+    tmp_dir = None
     try:
+        tmp_dir = shared_tmp_dir(profile)
         if args.tmp:
             profile_home = scratch / "home"
         else:
@@ -191,7 +196,7 @@ def run(args: argparse.Namespace) -> int:
         (sbox / "passwd").write_text(passwd)
         (sbox / "group").write_text(group)
 
-        bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg)
+        bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg, tmp_dir)
 
         # fail cleanly before opening fds that Popen would otherwise leak
         if shutil.which(bwrap[0]) is None:
@@ -227,6 +232,33 @@ def run(args: argparse.Namespace) -> int:
         return 128 - status if status < 0 else status
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        if args.tmp and tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def shared_tmp_dir(profile: str) -> Path:
+    """Host dir used as the sandbox's TMPDIR, shared by sessions of a profile.
+    Without XDG_RUNTIME_DIR it lives under the world-writable /tmp, where
+    another user could pre-create the predictable parent, so the parent must
+    be a real directory owned by the caller and closed to group and other."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        parent = Path(runtime) / "box" / "tmp"
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        parent = Path(f"/tmp/box-{os.getuid()}")
+        try:
+            parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(parent)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() \
+                or st.st_mode & 0o077:
+            raise BoxError(f"{parent} is not a private directory owned by you; "
+                           "remove it or set XDG_RUNTIME_DIR")
+    tmp_dir = parent / profile
+    tmp_dir.mkdir(mode=0o700, exist_ok=True)
+    return tmp_dir
 
 
 def find_box_file(start: Path) -> Path | None:
@@ -354,7 +386,7 @@ def identity_files(sandbox_home: str) -> tuple[str, str]:
 
 
 def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
-                     sbox: Path, cfg: Config | None) -> list[str]:
+                     sbox: Path, cfg: Config | None, tmp_dir: Path) -> list[str]:
     uid = os.getuid()
     user = BOX_USER
     # Present the persistent home at its real (canonical) host path instead of
@@ -387,6 +419,7 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         "--ro-bind-try", "/run/current-system", "/run/current-system",
         "--perms", "0700", "--dir", f"/run/user/{uid}",
         "--bind", str(profile_home), sandbox_home,
+        "--bind", str(tmp_dir), str(tmp_dir),
     ]
     for entry in ETC_ENTRIES:
         args += ["--ro-bind-try", f"/etc/{entry}", f"/etc/{entry}"]
@@ -415,6 +448,7 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         # work; combined with the identity home above they also survive gc
         "--setenv", "NIX_CONFIG", "use-xdg-base-directories = true",
         "--setenv", "BOX_PROFILE", profile,
+        "--setenv", "TMPDIR", str(tmp_dir),
     ]
     # /etc/set-environment vars NixOS programs need; passed through when set
     for var in ["LANG", "COLORTERM", "LOCALE_ARCHIVE", "TZDIR", "NIX_PATH",
