@@ -12,8 +12,13 @@ Network: own netns via pasta (user-mode NAT); nftables drops RFC1918,
 link-local, CGNAT and ULA, so only the internet is reachable; the host
 loopback is unreachable but the sandbox has its own.
 
-Config: walks up for a .box.toml naming the profile and declaring env and
-mounts; errors if none found unless --tmp (throwaway home) or --profile
+Devices: /dev holds only the basic nodes; /sys exposes only CPU, memory and
+cgroup info, and /proc hides its hardware listings. .box.toml can opt in to
+all USB devices with [devices] usb = true, or to some with a list of
+vendor:product IDs, and to /dev/kvm with kvm = true.
+
+Config: walks up for a .box.toml naming the profile and declaring env,
+mounts and devices; errors if none found unless --tmp (throwaway home) or --profile
 (named profile); both ignore .box.toml.
 """
 
@@ -48,6 +53,22 @@ ETC_ENTRIES = [
     "static",
 ]
 
+# The only parts of the host /sys exposed by default: what runtimes read to
+# size thread pools and allocators. Everything else in /sys describes hardware.
+SYS_ENTRIES = [
+    "devices/system/cpu",           # online CPUs, topology, cache sizes
+    "devices/system/node",          # NUMA layout
+    "fs/cgroup",                    # CPU and memory limits
+    "kernel/mm/transparent_hugepage",
+]
+
+# /proc entries listing host hardware, masked by an empty read-only tmpfs
+# (dirs) or an empty file (files)
+PROC_MASK_DIRS = ["acpi", "asound", "bus", "driver", "irq", "scsi", "tty"]
+PROC_MASK_FILES = ["consoles", "diskstats", "dma", "fb", "interrupts",
+                   "ioports", "iomem", "misc", "mtd", "mtrr", "partitions",
+                   "swaps"]
+
 # ioctl to open the user namespace owning a namespace fd (linux/nsfs.h)
 NS_GET_USERNS = 0xb701
 
@@ -58,6 +79,7 @@ GUEST_DNS = "10.64.0.3"
 GUEST_MASK = "24"
 
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+USB_ID = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
 PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # name presented for the caller's uid/gid inside the sandbox; only the names
@@ -195,6 +217,7 @@ def run(args: argparse.Namespace) -> int:
         passwd, group = identity_files(os.path.realpath(profile_home))
         (sbox / "passwd").write_text(passwd)
         (sbox / "group").write_text(group)
+        (sbox / "empty").touch()
 
         bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg, tmp_dir)
 
@@ -309,6 +332,27 @@ class Config:
         self.mounts_ro = self._read_mounts(mounts, "ro")
         self.mounts_rw = self._read_mounts(mounts, "rw")
 
+        devices = data.get("devices") or {}
+        if not isinstance(devices, dict):
+            raise BoxError(f"[devices] in {path} must be a table")
+        unknown = set(devices) - {"usb", "kvm"}
+        if unknown:
+            raise BoxError(f"[devices] in {path}: unknown key: {sorted(unknown)[0]}")
+        usb = devices.get("usb", False)
+        if isinstance(usb, list) and all(isinstance(i, str) for i in usb):
+            usb = [i.lower() for i in usb]
+            for i in usb:
+                if not USB_ID.match(i):
+                    raise BoxError(f"[devices] in {path}: invalid USB ID: '{i}'\n"
+                                   'Use "vendor:product" in hex, as lsusb prints it.')
+        elif not isinstance(usb, bool):
+            raise BoxError(f"[devices] in {path}: usb must be true, false "
+                           'or a list of "vendor:product" IDs')
+        self.usb: bool | list[str] = usb
+        self.kvm = devices.get("kvm", False)
+        if not isinstance(self.kvm, bool):
+            raise BoxError(f"[devices] in {path}: kvm must be true or false")
+
     def _read_mounts(self, mounts: dict, table: str) -> list[tuple[str, str]]:
         """(host, sandbox) pairs. Key is the sandbox path, value the host path;
         true means same path on both sides, false disables the entry. The host
@@ -407,6 +451,13 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         "--proc", "/proc",
         "--dev", "/dev",
     ]
+    proc_masks = [f"/proc/{d}" for d in PROC_MASK_DIRS
+                  if os.path.isdir(f"/proc/{d}")]
+    for d in proc_masks:
+        args += ["--tmpfs", d]
+    for f in PROC_MASK_FILES:
+        if os.path.exists(f"/proc/{f}"):
+            args += ["--ro-bind", str(sbox / "empty"), f"/proc/{f}"]
     for d in TMPFS_DIRS:
         args += ["--tmpfs", d]
     args += [
@@ -415,12 +466,13 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         "--ro-bind-try", "/usr", "/usr",
         "--ro-bind-try", "/lib", "/lib",
         "--ro-bind-try", "/lib64", "/lib64",
-        "--ro-bind-try", "/sys", "/sys",
         "--ro-bind-try", "/run/current-system", "/run/current-system",
         "--perms", "0700", "--dir", f"/run/user/{uid}",
         "--bind", str(profile_home), sandbox_home,
         "--bind", str(tmp_dir), str(tmp_dir),
     ]
+    for entry in SYS_ENTRIES:
+        args += ["--ro-bind-try", f"/sys/{entry}", f"/sys/{entry}"]
     for entry in ETC_ENTRIES:
         args += ["--ro-bind-try", f"/etc/{entry}", f"/etc/{entry}"]
     args += ["--ro-bind", str(share_dir() / "resolv.conf"), "/etc/resolv.conf"]
@@ -471,6 +523,21 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
                 if not os.path.exists(real):
                     raise BoxError(f"[mount.{table}] host path does not exist: {host}")
                 args += [flag, real, expand_path(sandbox, cfg.path.parent, sandbox_home)]
+    if cfg and cfg.kvm:
+        if os.path.exists("/dev/kvm"):
+            args += ["--dev-bind", "/dev/kvm", "/dev/kvm"]
+        else:
+            print("box: /dev/kvm does not exist, continuing without KVM",
+                  file=sys.stderr)
+    if cfg and isinstance(cfg.usb, list):
+        args += usb_device_binds(cfg.usb)
+    elif cfg and cfg.usb:
+        usb_roots = usb_sysfs_roots()
+        for d in ["/sys/bus/usb", *usb_roots]:
+            args += ["--ro-bind-try", d, d]
+        args += ["--dev-bind-try", "/dev/bus/usb", "/dev/bus/usb"]
+        for node in usb_dev_nodes(usb_roots):
+            args += ["--dev-bind-try", node, node]
     # Freeze the ephemeral skeleton read-only so accidental writes fail loudly
     # (EROFS) rather than silently vanishing on exit. --remount-ro is
     # non-recursive, so the rw sub-mounts ($HOME, the cwd, the writable tmpfs,
@@ -478,10 +545,91 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
     # mount is in place. Default-deny: the root catch-all covers bare skeleton
     # dirs (/var, /opt, ...), and every tmpfs not opted into WRITABLE_TMPFS.
     args += ["--remount-ro", "/"]
-    for d in TMPFS_DIRS:
+    for d in [*TMPFS_DIRS, *proc_masks]:
         if d not in WRITABLE_TMPFS:
             args += ["--remount-ro", d]
     return args
+
+
+def usb_sysfs_roots() -> list[str]:
+    """sysfs dirs of the USB root hubs (/sys/devices/.../usbN). Every USB
+    device, its interfaces and the class devices it spawns (ttyACM, video,
+    hidraw, block, ...) live below one of them."""
+    base = "/sys/bus/usb/devices"
+    try:
+        names = os.listdir(base)
+    except FileNotFoundError:
+        return []
+    return sorted(os.path.realpath(f"{base}/{n}") for n in names
+                  if re.fullmatch(r"usb\d+", n))
+
+
+def usb_dev_nodes(roots: list[str]) -> list[str]:
+    """/dev nodes of char and block devices backed by a USB device present
+    now. /dev/bus/usb is bound whole instead, so it is skipped here."""
+    nodes = []
+    for kind in ("char", "block"):
+        base = f"/sys/dev/{kind}"
+        try:
+            entries = os.listdir(base)
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            real = os.path.realpath(f"{base}/{entry}")
+            if not any(real.startswith(r + "/") for r in roots):
+                continue
+            node = dev_node(real)
+            if node and not node.startswith("/dev/bus/usb/"):
+                nodes.append(node)
+    return sorted(nodes)
+
+
+def usb_device_binds(ids: list[str]) -> list[str]:
+    """bwrap args exposing only the USB devices with the given vendor:product
+    IDs that are connected now: their sysfs dirs, /sys/bus/usb/devices links
+    for them and their interfaces, their usbfs nodes and the nodes of class
+    devices under them. Devices that re-enumerate later (reset into a
+    bootloader, replugged) get a new usbfs node and stay invisible."""
+    base = "/sys/bus/usb/devices"
+    try:
+        names = sorted(os.listdir(base))
+    except FileNotFoundError:
+        names = []
+    args = []
+    found = set()
+    for name in names:
+        if ":" in name:
+            continue
+        real = os.path.realpath(f"{base}/{name}")
+        try:
+            vid = Path(real, "idVendor").read_text().strip()
+            pid = Path(real, "idProduct").read_text().strip()
+        except OSError:
+            continue
+        if f"{vid}:{pid}" not in ids:
+            continue
+        found.add(f"{vid}:{pid}")
+        args += ["--ro-bind", real, real]
+        for n in names:
+            if n == name or n.startswith(name + ":"):
+                args += ["--symlink", os.path.realpath(f"{base}/{n}"), f"{base}/{n}"]
+        node = dev_node(real)
+        for n in ([node] if node else []) + usb_dev_nodes([real]):
+            args += ["--dev-bind-try", n, n]
+    for i in ids:
+        if i not in found:
+            print(f"box: USB device {i} is not connected", file=sys.stderr)
+    return args
+
+
+def dev_node(sysfs_dir: str) -> str | None:
+    """/dev path of the device at sysfs_dir, from its uevent DEVNAME."""
+    try:
+        uevent = Path(sysfs_dir, "uevent").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^DEVNAME=(.+)$", uevent, re.M)
+    return "/dev/" + m.group(1) if m else None
 
 
 def host_tool_binds() -> list[str]:

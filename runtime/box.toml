@@ -27,3 +27,25 @@ profile = "@PROFILE@"
 # [mount.rw]
 # "~/.config/git" = true
 # "/srv/shared" = true
+
+# Device access. By default the sandbox sees no hardware: /dev has only
+# null, zero, tty and the like, /sys only CPU, memory and cgroup info.
+#
+# usb = ["vendor:product", ...] exposes only the listed devices (IDs as
+# lsusb prints them) with their nodes (/dev/bus/usb/..., /dev/ttyACM0, ...).
+# Only devices connected when the box starts are found, and a device that
+# re-enumerates (reset into a bootloader, replugged) disappears until the
+# next start.
+#
+# usb = true exposes every USB device: the USB part of /sys, all of
+# /dev/bus/usb (libusb, sees hotplugged devices) and the nodes of devices
+# connected at startup (/dev/ttyACM0, /dev/video0, /dev/sdb, ...).
+#
+# kvm = true exposes /dev/kvm, so qemu and other VMMs run hardware
+# accelerated. VMs stay inside the sandbox: they see only its files, and
+# user-mode networking goes through its network policy.
+#
+# Host permissions still apply to every node.
+# [devices]
+# usb = ["2e8a:000a"]
+# kvm = true
