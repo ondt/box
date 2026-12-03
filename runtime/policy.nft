@@ -2,7 +2,8 @@
 # sandbox's own loopback stays usable; everything private-ranged that
 # would leave through the tap interface is dropped, except DNS to the
 # pasta forwarder at 10.64.0.3 (which must match the guest addresses
-# configured in box.py and resolv.conf).
+# configured in box.py and resolv.conf). Multicast and broadcast are
+# dropped too, so mDNS and SSDP can't discover LAN devices.
 table inet box {
   chain output {
     type filter hook output priority 0; policy accept;
@@ -11,5 +12,9 @@ table inet box {
     ip daddr 10.64.0.3 tcp dport 53 accept
     ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } drop
     ip6 daddr { ::1/128, fc00::/7, fe80::/10 } drop
+    # neighbour discovery and MLD go to multicast groups, IPv6 breaks without them
+    ip6 daddr ff00::/8 icmpv6 type { nd-neighbor-solicit, nd-router-solicit, mld-listener-report, mld2-listener-report } accept
+    ip daddr { 224.0.0.0/4, 255.255.255.255 } drop
+    ip6 daddr ff00::/8 drop
   }
 }

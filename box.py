@@ -9,7 +9,7 @@ TMPDIR is a per-profile host dir bound at the same path, so temp paths printed
 inside the sandbox also work on the host.
 
 Network: own netns via pasta (user-mode NAT); nftables drops RFC1918,
-link-local, CGNAT and ULA, so only the internet is reachable; the host
+link-local, CGNAT, ULA and multicast, so only the internet is reachable; the host
 loopback is unreachable but the sandbox has its own.
 
 Devices: /dev holds only the basic nodes; /sys exposes only CPU, memory and
@@ -723,6 +723,8 @@ def net_setup(info_read_fd: int, sbox: Path) -> None:
                  "pasta", "--config-net", "-q",
                  "-a", GUEST_ADDR, "-n", GUEST_MASK, "-g", GUEST_GW,
                  "--dns-forward", GUEST_DNS, "--no-map-gw",
+                 # keeps host loopback listeners unreachable from the sandbox
+                 "-T", "none", "-U", "none",
                  "--netns", f"/proc/{child}/ns/net"],
                 capture_output=True, text=True, timeout=10,
                 pass_fds=(userns_fd,))
