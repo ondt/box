@@ -15,7 +15,9 @@ loopback is unreachable but the sandbox has its own.
 Devices: /dev holds only the basic nodes; /sys exposes only CPU, memory and
 cgroup info, and /proc hides its hardware listings. .box.toml can opt in to
 all USB devices with [devices] usb = true, or to some with a list of
-vendor:product IDs, and to /dev/kvm with kvm = true.
+vendor:product IDs, to /dev/kvm with kvm = true, and to the GPU with
+gpu = true (render nodes, the /sys entries libdrm reads, NVIDIA nodes and
+the host driver libraries).
 
 Config: walks up for a .box.toml naming the profile and declaring env,
 mounts and devices; errors if none found unless --tmp (throwaway home) or --profile
@@ -541,7 +543,7 @@ class Config:
         devices = data.get("devices") or {}
         if not isinstance(devices, dict):
             raise BoxError(f"[devices] in {path} must be a table")
-        unknown = set(devices) - {"usb", "kvm"}
+        unknown = set(devices) - {"usb", "kvm", "gpu"}
         if unknown:
             raise BoxError(f"[devices] in {path}: unknown key: {sorted(unknown)[0]}")
         usb = devices.get("usb", False)
@@ -558,6 +560,9 @@ class Config:
         self.kvm = devices.get("kvm", False)
         if not isinstance(self.kvm, bool):
             raise BoxError(f"[devices] in {path}: kvm must be true or false")
+        self.gpu = devices.get("gpu", False)
+        if not isinstance(self.gpu, bool):
+            raise BoxError(f"[devices] in {path}: gpu must be true or false")
 
     def _read_mounts(self, mounts: dict, table: str) -> list[tuple[str, str]]:
         """(host, sandbox) pairs. Key is the sandbox path, value the host path;
@@ -825,6 +830,8 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         else:
             print("box: /dev/kvm does not exist, continuing without KVM",
                   file=sys.stderr)
+    if cfg and cfg.gpu:
+        args += gpu_binds()
     if cfg and isinstance(cfg.usb, list):
         args += usb_device_binds(cfg.usb)
     elif cfg and cfg.usb:
@@ -844,6 +851,62 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
     for d in [*TMPFS_DIRS, *proc_masks]:
         if d not in WRITABLE_TMPFS:
             args += ["--remount-ro", d]
+    return args
+
+
+def gpu_binds() -> list[str]:
+    """bwrap args exposing the host GPUs for rendering and compute.
+
+    Only render nodes (/dev/dri/renderD*): they cover GL, Vulkan, VA-API and
+    compute, while card nodes add modesetting and DRM master, which nothing
+    in a sandbox should need. libdrm finds devices by listing /dev/dri, then
+    reads /sys/dev/char/MAJ:MIN and the device dir it points to (bus type,
+    PCI IDs, the drm subdir); without those Mesa's Vulkan drivers find no
+    device. So each render node brings its device's sysfs dir (the parent for
+    virtio GPUs) and the /sys/dev/char and /sys/class/drm links to it.
+
+    The proprietary NVIDIA driver uses /dev/nvidia* and /proc/driver/nvidia
+    instead. Driver libraries come from /run/opengl-driver on NixOS (where
+    its libglvnd and Vulkan loader look) and /usr elsewhere, already bound;
+    /etc/vulkan, /etc/glvnd and /etc/OpenCL hold vendor files on other
+    distributions."""
+    args = []
+    try:
+        names = sorted(n for n in os.listdir("/dev/dri") if n.startswith("renderD"))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        node = f"/dev/dri/{name}"
+        try:
+            rdev = os.stat(node).st_rdev
+        except OSError:
+            continue
+        link = f"/sys/dev/char/{os.major(rdev)}:{os.minor(rdev)}"
+        class_dir = os.path.realpath(link)
+        device = os.path.realpath(f"{link}/device")
+        if os.path.basename(os.path.realpath(f"{device}/subsystem")) == "virtio":
+            device = os.path.dirname(device)
+        if not os.path.isdir(class_dir) or not os.path.isdir(device):
+            continue
+        args += ["--dev-bind", node, node,
+                 "--ro-bind", device, device,
+                 "--symlink", class_dir, link,
+                 "--symlink", class_dir, f"/sys/class/drm/{name}"]
+    nvidia = sorted(f"/dev/{n}" for n in os.listdir("/dev")
+                    if re.fullmatch(r"nvidia(\d+|ctl|-uvm|-uvm-tools|-modeset)", n))
+    if os.path.isdir("/dev/nvidia-caps"):
+        nvidia.append("/dev/nvidia-caps")
+    for node in nvidia:
+        args += ["--dev-bind", node, node]
+    if nvidia:
+        args += ["--ro-bind-try", "/proc/driver/nvidia", "/proc/driver/nvidia"]
+    if not names and not nvidia:
+        print("box: no GPU render node or NVIDIA device found, continuing "
+              "without GPU", file=sys.stderr)
+        return []
+    for d in ["/run/opengl-driver", "/run/opengl-driver-32",
+              "/etc/vulkan", "/etc/glvnd", "/etc/OpenCL"]:
+        args += ["--ro-bind-try", d, d]
     return args
 
 

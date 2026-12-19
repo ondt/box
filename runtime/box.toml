@@ -58,7 +58,15 @@ profile = "@PROFILE@"
 # accelerated. VMs stay inside the sandbox: they see only its files, and
 # user-mode networking goes through its network policy.
 #
+# gpu = true exposes the GPU render nodes (/dev/dri/renderD*) with the
+# parts of /sys that Mesa and libdrm read to identify them, the NVIDIA nodes
+# (/dev/nvidia*) when the proprietary driver is loaded, and the host driver
+# libraries (/run/opengl-driver on NixOS). That covers OpenGL, Vulkan, video
+# decoding and compute without a display. The card nodes (/dev/dri/card*),
+# which drive the display itself, stay hidden.
+#
 # Host permissions still apply to every node.
 # [devices]
 # usb = ["2e8a:000a"]
 # kvm = true
+# gpu = true
