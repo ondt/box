@@ -19,7 +19,8 @@ vendor:product IDs, and to /dev/kvm with kvm = true.
 
 Config: walks up for a .box.toml naming the profile and declaring env,
 mounts and devices; errors if none found unless --tmp (throwaway home) or --profile
-(named profile); both ignore .box.toml.
+(named profile); both ignore .box.toml. [mount.rw] "." = true binds the whole
+directory holding .box.toml read-write, not only the cwd.
 """
 
 import argparse
@@ -191,8 +192,8 @@ def run(args: argparse.Namespace) -> int:
     data_dir = os.environ.get("BOX_DATA_DIR") or os.path.join(
         os.environ.get("XDG_DATA_HOME") or f"{home}/.local/share", "box")
 
-    # may re-expose the real home if the cwd contains it
-    confirm_cwd(pwd_real, data_dir)
+    # may re-expose the real home if the confirmed directory contains it
+    confirm_mount(confirm_dir(pwd_real, cfg), data_dir)
 
     scratch = Path(tempfile.mkdtemp(prefix="box.", dir=os.environ.get("XDG_RUNTIME_DIR", "/tmp")))
     tmp_dir = None
@@ -388,21 +389,34 @@ def expand_path(p: str, box_dir: Path, home: str) -> str:
     return str(box_dir / p)
 
 
-def confirm_cwd(pwd_real: str, data_dir: str) -> None:
-    """Confirm the read-write cwd bind on first use in a directory, then record
-    the approval (one path per line under the data dir). Prompt defaults to yes."""
+def confirm_dir(pwd_real: str, cfg: Config | None) -> str:
+    """The directory to confirm on first use: the outermost [mount.rw] host
+    directory containing the cwd (with "." = true, the .box.toml dir), since
+    it makes more than the cwd writable, or the cwd when there is none."""
+    outer = pwd_real
+    for host, _ in (cfg.mounts_rw if cfg else []):
+        real = os.path.realpath(host)
+        if Path(outer).is_relative_to(real):
+            outer = real
+    return outer
+
+
+def confirm_mount(dir_real: str, data_dir: str) -> None:
+    """Confirm the read-write bind of dir_real (see confirm_dir) on first use,
+    then record the approval (one path per line under the data dir). Prompt
+    defaults to yes."""
     approved = Path(data_dir) / "approved-dirs"
     try:
         known = set(approved.read_text().splitlines())
     except FileNotFoundError:
         known = set()
-    if pwd_real in known:
+    if dir_real in known:
         return
     # bare Enter or non-interactive stdin proceeds; only "no" aborts
     if sys.stdin.isatty():
         try:
             answer = input(
-                f"box: {pwd_real} will be mounted read-write inside the sandbox.\n"
+                f"box: {dir_real} will be mounted read-write inside the sandbox.\n"
                 "Proceed? [Y/n] ")
         except EOFError:
             answer = ""
@@ -410,7 +424,7 @@ def confirm_cwd(pwd_real: str, data_dir: str) -> None:
             raise BoxError("aborted")
     approved.parent.mkdir(parents=True, exist_ok=True)
     with approved.open("a") as f:
-        f.write(pwd_real + "\n")
+        f.write(dir_real + "\n")
 
 
 def identity_files(sandbox_home: str) -> tuple[str, str]:

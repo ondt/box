@@ -24,9 +24,14 @@ profile = "@PROFILE@"
 # Read-write binds. Bind a directory rather than a single file: tools that
 # save by writing a temp file and renaming it over the target (git config,
 # most editors) fail with EBUSY on a single-file bind.
+#
+# "." = true binds the directory holding this file. Put this file in a folder
+# that contains several projects and the sandbox sees all of them, whichever
+# one you start box in.
 # [mount.rw]
 # "~/.config/git" = true
 # "/srv/shared" = true
+# "." = true
 
 # Device access. By default the sandbox sees no hardware: /dev has only
 # null, zero, tty and the like, /sys only CPU, memory and cgroup info.
