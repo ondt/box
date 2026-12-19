@@ -22,6 +22,18 @@ mounts and devices; errors if none found unless --tmp (throwaway home) or --prof
 (named profile); both ignore .box.toml. [mount.rw] "." = true binds the whole
 directory holding .box.toml read-write, not only the cwd.
 
+Approval: the sandbox can write the cwd, so it could edit .box.toml or plant
+one in a subdirectory to widen its own access on the next run. box keeps a
+copy of every .box.toml you approved under <data dir>/approved-configs, at the
+file's path mirrored below it. When the file is new or its bytes differ from
+that copy (comments and whitespace included), box shows it, as a diff against
+the approved copy when there is one, and asks; the answer defaults to no and
+a non-interactive stdin aborts. The directory mounted read-write (see
+confirm_dir) is approved once too, listed in <data dir>/approved-dirs; that
+prompt defaults to yes, and when both are due they are one prompt. box --init
+approves the file it writes. Both stores are bound read-only into the sandbox
+wherever a read-write mount would expose them.
+
 Shared home files: every file under ${XDG_CONFIG_HOME:-~/.config}/box/home
 shows up at the same path in every profile home, --tmp included, so
 ~/.config/box/home/.config/foo/foo.conf becomes ~/.config/foo/foo.conf inside
@@ -35,6 +47,7 @@ Links whose source file is gone are removed on the next start.
 """
 
 import argparse
+import difflib
 import fcntl
 import json
 import os
@@ -171,14 +184,24 @@ def do_init(args: argparse.Namespace) -> None:
     if os.path.lexists(".box.toml"):
         raise BoxError(f".box.toml already exists in {os.getcwd()}")
     template = (share_dir() / "box.toml").read_text()
-    Path(".box.toml").write_text(template.replace("@PROFILE@", profile))
+    raw = template.replace("@PROFILE@", profile).encode()
+    box_file = Path(os.getcwd(), ".box.toml")
+    box_file.write_bytes(raw)
+    # the user asked for exactly this file, so it needs no review
+    record_config(approved_config_copy(box_data_dir(), box_file), raw)
     print(f"box: wrote {os.getcwd()}/.box.toml with profile '{profile}'")
 
 
-def run(args: argparse.Namespace) -> int:
+def box_data_dir() -> str:
     home = os.environ.get("HOME")
     if not home:
         raise BoxError("HOME is not set")
+    return os.environ.get("BOX_DATA_DIR") or os.path.join(
+        os.environ.get("XDG_DATA_HOME") or f"{home}/.local/share", "box")
+
+
+def run(args: argparse.Namespace) -> int:
+    data_dir = box_data_dir()
     pwd_real = os.getcwd()
     cmd = args.command or [os.environ.get("SHELL", "bash")]
 
@@ -200,16 +223,17 @@ def run(args: argparse.Namespace) -> int:
                 "Create one with 'box --init' in the project root or any parent,\n"
                 "run with --profile NAME to pick a profile directly,\n"
                 "or run with --tmp for the scratch profile.")
-        cfg = Config(box_file)
+        cfg = Config(box_file, box_file.read_bytes())
         profile = cfg.profile
         if not PROFILE_NAME.match(profile):
             raise BoxError(f"invalid profile name: '{profile}'")
 
-    data_dir = os.environ.get("BOX_DATA_DIR") or os.path.join(
-        os.environ.get("XDG_DATA_HOME") or f"{home}/.local/share", "box")
-
     # may re-expose the real home if the confirmed directory contains it
-    confirm_mount(confirm_dir(pwd_real, cfg), data_dir)
+    confirm(confirm_dir(pwd_real, cfg), cfg, data_dir)
+    # created up front so build_bwrap_args can bind them read-only
+    stores = [Path(data_dir) / "approved-dirs", Path(data_dir) / "approved-configs"]
+    stores[1].mkdir(parents=True, exist_ok=True)
+    stores[0].touch()
 
     scratch = Path(tempfile.mkdtemp(prefix="box.", dir=os.environ.get("XDG_RUNTIME_DIR", "/tmp")))
     tmp_dir = None
@@ -227,8 +251,8 @@ def run(args: argparse.Namespace) -> int:
         shutil.copy(share_dir() / "entry.sh", sbox / "entry.sh")
         (sbox / "entry.sh").chmod(0o755)
 
-        home_src = Path(os.environ.get("XDG_CONFIG_HOME") or f"{home}/.config") \
-            / "box" / "home"
+        home_src = Path(os.environ.get("XDG_CONFIG_HOME")
+                        or f"{os.environ['HOME']}/.config") / "box" / "home"
         home_src = home_src.resolve() if home_src.is_dir() else None
         if home_src:
             (sbox / "home").mkdir()  # mount point for the bind
@@ -246,7 +270,7 @@ def run(args: argparse.Namespace) -> int:
         (sbox / "empty").touch()
 
         bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg, tmp_dir,
-                                 home_src)
+                                 home_src, tuple(os.path.realpath(p) for p in stores))
 
         # fail cleanly before opening fds that Popen would otherwise leak
         if shutil.which(bwrap[0]) is None:
@@ -473,13 +497,15 @@ def find_box_file(start: Path) -> Path | None:
 
 
 class Config:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, raw: bytes):
+        """raw is the file's content, read once so the bytes approved in
+        confirm are the bytes parsed here."""
         self.path = path
-        with open(path, "rb") as f:
-            try:
-                data = tomllib.load(f)
-            except tomllib.TOMLDecodeError as e:
-                raise BoxError(f"invalid TOML in {path}: {e}")
+        self.raw = raw
+        try:
+            data = tomllib.loads(raw.decode())
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            raise BoxError(f"invalid TOML in {path}: {e}")
 
         self.profile = data.get("profile")
         if not isinstance(self.profile, str) or not self.profile:
@@ -580,30 +606,91 @@ def confirm_dir(pwd_real: str, cfg: Config | None) -> str:
     return outer
 
 
-def confirm_mount(dir_real: str, data_dir: str) -> None:
-    """Confirm the read-write bind of dir_real (see confirm_dir) on first use,
-    then record the approval (one path per line under the data dir). Prompt
-    defaults to yes."""
-    approved = Path(data_dir) / "approved-dirs"
+def confirm(dir_real: str, cfg: Config | None, data_dir: str) -> None:
+    """Ask before first use of the read-write directory dir_real (see
+    confirm_dir) and before using a .box.toml whose content was never
+    approved; record both approvals. The directory alone defaults to yes. A
+    new or changed config defaults to no and needs a terminal, since the
+    sandbox itself may have written it; its prompt covers the directory too."""
+    approved_dirs = Path(data_dir) / "approved-dirs"
     try:
-        known = set(approved.read_text().splitlines())
+        dir_new = dir_real not in approved_dirs.read_text().splitlines()
     except FileNotFoundError:
-        known = set()
-    if dir_real in known:
-        return
-    # bare Enter or non-interactive stdin proceeds; only "no" aborts
-    if sys.stdin.isatty():
+        dir_new = True
+    mount_note = (f"box: {printable(dir_real)} will be mounted read-write "
+                  "inside the sandbox.\n")
+
+    copy = approved_config_copy(data_dir, cfg.path) if cfg else None
+    old = None
+    if copy is not None:
         try:
-            answer = input(
-                f"box: {dir_real} will be mounted read-write inside the sandbox.\n"
-                "Proceed? [Y/n] ")
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() in ("n", "no"):
+            old = copy.read_bytes()
+        except FileNotFoundError:
+            pass
+    if cfg and old != cfg.raw:
+        state = "is new" if old is None else "changed since you last approved it"
+        if not sys.stdin.isatty():
+            raise BoxError(f"{printable(str(cfg.path))} {state}; "
+                           "run box from a terminal to review it")
+        new_lines = cfg.raw.decode().removesuffix("\n").split("\n")
+        if old is None:
+            shown = [f"+{line}" for line in new_lines]
+        else:
+            old_lines = old.decode(errors="replace").removesuffix("\n").split("\n")
+            # whole file as context, so every change shows under its [table]
+            shown = list(difflib.unified_diff(
+                old_lines, new_lines, "approved", str(cfg.path),
+                n=max(len(old_lines), len(new_lines)), lineterm=""))[2:] \
+                or ["(only line endings or the final newline differ)"]
+        sys.stderr.write(f"box: {printable(str(cfg.path))} {state}:\n"
+                         + "".join(f"  {printable(line)}\n" for line in shown)
+                         + (mount_note if dir_new else ""))
+        if ask("Use this config? [y/N] ") not in ("y", "yes"):
             raise BoxError("aborted")
-    approved.parent.mkdir(parents=True, exist_ok=True)
-    with approved.open("a") as f:
-        f.write(dir_real + "\n")
+        record_config(copy, cfg.raw)
+    elif dir_new and sys.stdin.isatty():
+        # bare Enter or non-interactive stdin proceeds; only "no" aborts
+        sys.stderr.write(mount_note)
+        if ask("Proceed? [Y/n] ") in ("n", "no"):
+            raise BoxError("aborted")
+    if dir_new:
+        approved_dirs.parent.mkdir(parents=True, exist_ok=True)
+        with approved_dirs.open("a") as f:
+            f.write(dir_real + "\n")
+
+
+def ask(prompt: str) -> str:
+    """Answer read from the terminal, lowercased; prompt goes to stderr so a
+    redirected stdout doesn't swallow it. EOF counts as an empty answer."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower()
+
+
+# Control characters and bidi overrides, which could make a config shown for
+# approval display differently from what it contains.
+HIDDEN_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f"
+                          r"\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+def printable(text: str) -> str:
+    return HIDDEN_CHARS.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def approved_config_copy(data_dir: str, box_file: Path) -> Path:
+    """Where the last approved content of box_file is kept: its path mirrored
+    under <data_dir>/approved-configs. Keyed by the real path of the dir
+    holding it, not of the file, so a .box.toml symlinked to a config approved
+    elsewhere still counts as new here."""
+    key = Path(os.path.realpath(box_file.parent), box_file.name)
+    return Path(data_dir, "approved-configs", *key.parts[1:])
+
+
+def record_config(copy: Path, raw: bytes) -> None:
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    tmp = copy.with_name(copy.name + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(copy)
 
 
 def identity_files(sandbox_home: str) -> tuple[str, str]:
@@ -624,7 +711,8 @@ def identity_files(sandbox_home: str) -> tuple[str, str]:
 
 def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
                      sbox: Path, cfg: Config | None, tmp_dir: Path,
-                     home_src: Path | None = None) -> list[str]:
+                     home_src: Path | None = None,
+                     protect: tuple[str, ...] = ()) -> list[str]:
     uid = os.getuid()
     user = BOX_USER
     # Present the persistent home at its real (canonical) host path instead of
@@ -704,6 +792,8 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
         if os.environ.get(var):
             args += ["--setenv", var, os.environ[var]]
 
+    rw_binds = [(sandbox_home, sandbox_home), (pwd_real, pwd_real),
+                (os.path.realpath(tmp_dir), str(tmp_dir))]
     if cfg:
         # passthrough reads host env, literal carries its value; keys can't collide
         for var in cfg.env_pass:
@@ -717,7 +807,18 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
                 real = os.path.realpath(host)
                 if not os.path.exists(real):
                     raise BoxError(f"[mount.{table}] host path does not exist: {host}")
-                args += [flag, real, expand_path(sandbox, cfg.path.parent, sandbox_home)]
+                dest = expand_path(sandbox, cfg.path.parent, sandbox_home)
+                args += [flag, real, dest]
+                if table == "rw":
+                    rw_binds.append((real, dest))
+    # Bind the approval stores read-only wherever a read-write bind exposes
+    # them, so the sandbox can't approve its own config. A rw bind of one of
+    # their ancestors still lets it rename that ancestor away, but such a bind
+    # (say, of the real home) already hands it ~/.bashrc and the like.
+    for path in protect:
+        for host, dest in rw_binds:
+            if Path(path).is_relative_to(host):
+                args += ["--ro-bind", path, str(Path(dest, Path(path).relative_to(host)))]
     if cfg and cfg.kvm:
         if os.path.exists("/dev/kvm"):
             args += ["--dev-bind", "/dev/kvm", "/dev/kvm"]
