@@ -2,6 +2,14 @@
 # ${XDG_DATA_HOME:-~/.local/share}/box/profiles/. Projects that share a profile
 # name share one home -- state, caches, agent logins; projects with different
 # names stay isolated. This is the name given to --init.
+#
+# Files you want in every profile home go in ~/.config/box/home/ instead, laid
+# out like $HOME: ~/.config/box/home/.config/foo/foo.conf appears read-only as
+# ~/.config/foo/foo.conf in every box, while ~/.config/foo stays writable.
+# Use plain files or symlinks into /nix/store (as home-manager makes); the
+# home gets a symlink to the store path, or for a plain file to its read-only
+# bind at /run/box/home, so edits show up live. A file the profile home
+# already has at that path wins, with a warning on start.
 profile = "@PROFILE@"
 
 # Environment variables set inside the sandbox.

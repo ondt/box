@@ -21,6 +21,17 @@ Config: walks up for a .box.toml naming the profile and declaring env,
 mounts and devices; errors if none found unless --tmp (throwaway home) or --profile
 (named profile); both ignore .box.toml. [mount.rw] "." = true binds the whole
 directory holding .box.toml read-write, not only the cwd.
+
+Shared home files: every file under ${XDG_CONFIG_HOME:-~/.config}/box/home
+shows up at the same path in every profile home, --tmp included, so
+~/.config/box/home/.config/foo/foo.conf becomes ~/.config/foo/foo.conf inside
+each box. Each source is a plain file or a symlink into /nix/store (as
+home-manager makes). The dir is bound read-only at /run/box/home, and on each
+start the home gets a symlink per file: straight to the resolved /nix/store
+path, or for a plain file to /run/box/home/<path>, so host edits show up live.
+Parent dirs are ordinary writable dirs. A file the home already
+has at that path is kept and box warns; delete it to switch to the shared one.
+Links whose source file is gone are removed on the next start.
 """
 
 import argparse
@@ -86,6 +97,11 @@ PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # name presented for the caller's uid/gid inside the sandbox; only the names
 # are synthetic, the ids stay the caller's (see identity_files)
 BOX_USER = "user"
+
+# where $XDG_CONFIG_HOME/box/home is bound read-only inside the sandbox;
+# profile homes get symlinks into it for its plain files (see sync_home_files)
+HOME_FILES_MOUNT = "/run/box/home"
+NIX_STORE = "/nix/store"
 
 # tmpfs mounts forming the ephemeral skeleton. All but WRITABLE_TMPFS are
 # remounted read-only once the rest of the tree is in place (build_bwrap_args),
@@ -205,14 +221,23 @@ def run(args: argparse.Namespace) -> int:
             profile_home = Path(data_dir) / "profiles" / profile / "home"
         profile_home.mkdir(parents=True, exist_ok=True)
 
-        # silence zsh startup wizard
-        (profile_home / ".zshrc").touch()
-
         # entry.sh (at the stable /run/box path) plus the net-ready/net-failed flags
         sbox = scratch / "sandbox"
         sbox.mkdir()
         shutil.copy(share_dir() / "entry.sh", sbox / "entry.sh")
         (sbox / "entry.sh").chmod(0o755)
+
+        home_src = Path(os.environ.get("XDG_CONFIG_HOME") or f"{home}/.config") \
+            / "box" / "home"
+        home_src = home_src.resolve() if home_src.is_dir() else None
+        if home_src:
+            (sbox / "home").mkdir()  # mount point for the bind
+            sync_home_files(home_src, profile_home,
+                            None if args.tmp else profile_home.parent / "home-files.json")
+
+        # silence zsh startup wizard; lexists so a managed or dangling link is kept
+        if not os.path.lexists(profile_home / ".zshrc"):
+            (profile_home / ".zshrc").touch()
 
         # synthesized /etc/passwd and /etc/group (bound in build_bwrap_args)
         passwd, group = identity_files(os.path.realpath(profile_home))
@@ -220,7 +245,8 @@ def run(args: argparse.Namespace) -> int:
         (sbox / "group").write_text(group)
         (sbox / "empty").touch()
 
-        bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg, tmp_dir)
+        bwrap = build_bwrap_args(profile, profile_home, pwd_real, sbox, cfg, tmp_dir,
+                                 home_src)
 
         # fail cleanly before opening fds that Popen would otherwise leak
         if shutil.which(bwrap[0]) is None:
@@ -283,6 +309,159 @@ def shared_tmp_dir(profile: str) -> Path:
     tmp_dir = parent / profile
     tmp_dir.mkdir(mode=0o700, exist_ok=True)
     return tmp_dir
+
+
+def sync_home_files(src: Path, home: Path, manifest: Path | None) -> None:
+    """Make every file under src appear at the same relative path in home, as
+    a symlink, so only the file is managed and its parent dirs stay ordinary
+    writable dirs. A source that resolves into /nix/store gets a link straight
+    to that store path, rewritten on each start so rebuilds show up. A plain
+    file gets a link into src itself, which the sandbox sees read-only at
+    HOME_FILES_MOUNT, so host edits show up live.
+
+    A destination is box's only if it is a symlink into one of those two
+    places and manifest (outside home) lists it, or, with no manifest (a
+    throwaway home), it already points at the expected target. Anything else
+    belongs to the user and is left alone with a warning. Links listed in the
+    manifest whose source is gone are removed."""
+    files = collect_home_files(src)
+    owned: set[str] = set()
+    if manifest is not None:
+        try:
+            data = json.loads(manifest.read_text())
+            if isinstance(data, list):
+                owned = {r for r in data if isinstance(r, str)}
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+
+    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    placed = []
+    try:
+        for rel, target in files.items():
+            if link_home_file(home_fd, rel, target, rel in owned):
+                placed.append(rel)
+        for rel in sorted(owned - files.keys()):
+            unlink_home_file(home_fd, rel)
+    finally:
+        os.close(home_fd)
+
+    if manifest is not None and (placed or owned):
+        tmp = manifest.with_name(manifest.name + ".tmp")
+        tmp.write_text(json.dumps(placed) + "\n")
+        tmp.replace(manifest)
+
+
+def collect_home_files(src: Path) -> dict[str, str]:
+    """Relative path -> link target for every file under src, following
+    symlinked dirs. Sources resolving into /nix/store link there. A plain file
+    links to HOME_FILES_MOUNT/<rel>, but only if no part of its path below
+    src is a symlink: a symlink would be resolved inside the sandbox, where
+    host paths outside the bind are missing. Anything else is skipped with a
+    warning."""
+    files: dict[str, str] = {}
+    seen = set()
+    for d, dirs, names in src.walk(follow_symlinks=True):
+        if d.resolve() in seen:
+            dirs.clear()  # symlink loop or a dir reached twice
+            continue
+        seen.add(d.resolve())
+        dirs.sort()
+        for name in sorted(names):
+            p = d / name
+            rel = p.relative_to(src)
+            real = p.resolve()
+            if p.is_file() and real.is_relative_to(NIX_STORE):
+                files[rel.as_posix()] = str(real)
+            elif p.is_file() and not any(
+                    (src / part).is_symlink() for part in [rel, *rel.parents][:-1]):
+                files[rel.as_posix()] = f"{HOME_FILES_MOUNT}/{rel.as_posix()}"
+            else:
+                warn(f"skipping {p}: neither a plain file nor a link to a "
+                     f"file in {NIX_STORE}")
+    return files
+
+
+def open_home_dir(home_fd: int, parts: list[str], create: bool) -> int | None:
+    """fd of the dir parts below home_fd, creating missing ones if create.
+    Never follows a symlink: the sandbox owns home and could point one at a
+    host path. None if a component is missing, a symlink or not a dir."""
+    fd = os.dup(home_fd)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def link_home_file(home_fd: int, rel: str, target: str, owned: bool) -> bool:
+    """Ensure home/rel is a link to target. An existing link is replaced only
+    if box owns it (see sync_home_files). False, with a warning, if something
+    of the user's is in the way."""
+    *parents, name = rel.split("/")
+    fd = open_home_dir(home_fd, parents, create=True)
+    if fd is None:
+        warn(f"not placing ~/{rel}: a parent in the profile home is not a directory")
+        return False
+    try:
+        try:
+            os.symlink(target, name, dir_fd=fd)
+            return True
+        except FileExistsError:
+            pass
+        current = read_link(fd, name)
+        if current == target:
+            return True
+        if owned and is_box_target(current):
+            # new link beside the old one, renamed over it atomically
+            tmp = f".{name}.box-{secrets.token_hex(4)}"
+            os.symlink(target, tmp, dir_fd=fd)
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            return True
+        warn(f"not placing ~/{rel}: the profile home already has its own; "
+             "delete it there to use the shared file")
+        return False
+    finally:
+        os.close(fd)
+
+
+def unlink_home_file(home_fd: int, rel: str) -> None:
+    """Remove home/rel if it is still a link box made; leave anything else."""
+    *parents, name = rel.split("/")
+    fd = open_home_dir(home_fd, parents, create=False)
+    if fd is None:
+        return
+    try:
+        if is_box_target(read_link(fd, name)):
+            os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def read_link(dir_fd: int, name: str) -> str | None:
+    try:
+        return os.readlink(name, dir_fd=dir_fd)
+    except OSError:  # missing, or not a symlink
+        return None
+
+
+def is_box_target(target: str | None) -> bool:
+    """Whether a link with this target can be one box made."""
+    return target is not None and any(
+        target.startswith(p + "/") for p in (NIX_STORE, HOME_FILES_MOUNT))
+
+
+def warn(msg: str) -> None:
+    print(f"box: {msg}", file=sys.stderr)
 
 
 def find_box_file(start: Path) -> Path | None:
@@ -444,7 +623,8 @@ def identity_files(sandbox_home: str) -> tuple[str, str]:
 
 
 def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
-                     sbox: Path, cfg: Config | None, tmp_dir: Path) -> list[str]:
+                     sbox: Path, cfg: Config | None, tmp_dir: Path,
+                     home_src: Path | None = None) -> list[str]:
     uid = os.getuid()
     user = BOX_USER
     # Present the persistent home at its real (canonical) host path instead of
@@ -497,6 +677,7 @@ def build_bwrap_args(profile: str, profile_home: Path, pwd_real: str,
     args += [
         "--bind", pwd_real, pwd_real,
         "--ro-bind", str(sbox), "/run/box",
+        *(["--ro-bind", str(home_src), HOME_FILES_MOUNT] if home_src else []),
         "--chdir", pwd_real,
         "--clearenv",
         "--setenv", "HOME", sandbox_home,
